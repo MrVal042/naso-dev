@@ -555,6 +555,36 @@ test('a listed env file with a value under a secret name is refused, and the val
   });
 });
 
+test('a placeholder or an empty-default reference under a secret name commits; a value that only contains the word does not', async () => {
+  await withGate(async ({ dir, commit }) => {
+    await listEnvFiles(dir, ['.env.development']);
+    const lines = [
+      'SMTP_PASSWORD=<set in the vault>',
+      'STRIPE_WEBHOOK_SECRET="<from the Stripe dashboard>"',
+      'SENTRY_AUTH_TOKEN=your-sentry-auth-token',
+      'MAPS_API_KEY=YOUR_MAPS_API_KEY',
+      'SESSION_SECRET=replace-me',
+      'ADMIN_PASSWORD=changeme',
+      'CI_TOKEN=xxxxxxxx',
+      'MAIL_PASSWORD=********',
+      'DB_PASSWORD=${DB_PASSWORD:-}',
+    ];
+    await put(dir, '.env.development', `${lines.join('\n')}\n`);
+    const clean = await commit('.env.development');
+    assert.equal(clean.code, 0, clean.output);
+    assert.doesNotMatch(clean.output, /ENV_SECRET_VALUE/, clean.output);
+
+    // The word inside a value, or brackets that do not wrap all of it, is a value.
+    const real = [`REDIS_PASSWORD=${PASSWORD_VALUE}-your`, `QUEUE_TOKEN=<${PASSWORD_VALUE}`];
+    await put(dir, '.env.development', `${[...lines, ...real].join('\n')}\n`);
+    const refused = await commit('.env.development');
+    assert.notEqual(refused.code, 0, refused.output);
+    assert.match(refused.output, /\.env\.development:10\s+ENV_SECRET_VALUE/, refused.output);
+    assert.match(refused.output, /\.env\.development:11\s+ENV_SECRET_VALUE/, refused.output);
+    assert.ok(!refused.output.includes(PASSWORD_VALUE), refused.output);
+  });
+});
+
 test('a known key shape in a listed env file is refused under a harmless name too', async () => {
   await withGate(async ({ dir, commit }) => {
     await listEnvFiles(dir, ['.env.staging']);

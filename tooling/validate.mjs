@@ -205,9 +205,15 @@ export function parseEnvAssignment(text) {
 }
 
 /**
- * A value that cannot be a credential: nothing, a switch, a number, a duration, or a
- * reference to a variable set somewhere else. `${DB_PASSWORD:-hunter2}` is not a
- * reference, because its default is a value.
+ * A value that cannot be a credential: nothing, a switch, a number, a duration, a
+ * reference to a variable set somewhere else, or a placeholder. `${DB_PASSWORD:-hunter2}`
+ * is not a reference, because its default is a value; `${DB_PASSWORD:-}` is.
+ *
+ * Placeholders pass because a committed env file is mostly a template for the values that
+ * live elsewhere: across the `.env*` templates we sampled, `<set in vault>` and
+ * `your-sentry-token` were most of what a secret name held. Refusing them would put an
+ * allow marker on every such line, and a marker on every line hides the one real value.
+ * The test is the whole value, not a word inside it: `hunter2-your` is a password.
  */
 function isHarmlessValue(value) {
   const v = value.trim();
@@ -216,8 +222,18 @@ function isHarmlessValue(value) {
     /^(true|false|yes|no|on|off)$/i.test(v) ||
     /^-?\d+(\.\d+)?$/.test(v) ||
     /^\d+(\.\d+)?\s*(ms|s|sec|m|min|h|d|w|y)$/i.test(v) ||
-    /^\$\{[A-Za-z_]\w*\}$/.test(v) ||
-    /^\$[A-Za-z_]\w*$/.test(v)
+    /^\$\{[A-Za-z_]\w*(:?-)?\}$/.test(v) ||
+    /^\$[A-Za-z_]\w*$/.test(v) ||
+    isPlaceholder(v)
+  );
+}
+
+function isPlaceholder(v) {
+  return (
+    /^<[^<>]*>$/.test(v) ||
+    /^your[-_ ]/i.test(v) ||
+    /^(replace|change)[-_ ]?(me|with|this)\b/i.test(v) ||
+    /^(x{3,}|\*{3,})$/i.test(v)
   );
 }
 
