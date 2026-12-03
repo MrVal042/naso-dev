@@ -878,7 +878,7 @@ export const CONTENT_RULES = [
 ];
 
 /** Escape hatch for a line that legitimately contains a secret-shaped string. */
-const ALLOW_MARKER = 'naso-allow-secret';
+export const ALLOW_MARKER = 'naso-allow-secret';
 
 const LOCKFILE_PATTERN =
   /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb|bun\.lock|Cargo\.lock|go\.sum|composer\.lock|poetry\.lock|Pipfile\.lock|Podfile\.lock|packages\.lock\.json)$/i;

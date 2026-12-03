@@ -30,7 +30,7 @@
 // Zero external dependencies — Node.js core modules only.
 
 import { readFile, writeFile } from 'node:fs/promises';
-import { locateHandoff, nowLineCount, NOW_CAP } from './handoff.mjs';
+import { locateHandoff, nowLineCount, NOW_CAP, repoContext } from './handoff.mjs';
 import path from 'node:path';
 import {
   pathExists,
@@ -46,6 +46,9 @@ import {
   parseArgs,
   run,
   scanStagedContent,
+  parseAddedLines,
+  scanAddedLines,
+  ALLOW_MARKER,
   compareVersions,
   toolVersion,
   coversUnit,
@@ -129,6 +132,199 @@ export function classifySecretPath(p) {
   if (segments(p).some((seg) => SECRET_SEGMENTS.has(seg))) hits.push('SECRET_SEG');
 
   return [...new Set(hits)].filter((rule) => !(isEnvAllowlisted(p) && rule === 'ENV_FILE'));
+}
+
+// ---------------------------------------------------------------------------
+// Env files a team commits on purpose
+// ---------------------------------------------------------------------------
+//
+// Some teams commit `.env.development` or `.env.staging` because their infrastructure
+// reads them. Refusing those by name did not stop the commit: it moved the edit into a
+// web editor, where nothing checks anything. A file listed under
+// `"secrets": { "committedEnvFiles": [...] }` is read line by line instead: the key
+// shapes, plus a value under a name that says it is a credential.
+
+/** The last word of a name that holds a credential. */
+const SECRET_LAST_WORDS = new Set(['password', 'passwd', 'passphrase', 'secret', 'token', 'credential', 'credentials', 'apikey', 'accesskey', 'secretkey']);
+/** Short forms that only mean a password after a prefix: a bare `PWD` is the shell's working directory. */
+const SECRET_LAST_WORDS_PREFIXED = new Set(['pass', 'pwd']);
+/** `<word>_KEY` is a credential for these words; `SITE_KEY` and `PUBLISHABLE_KEY` are public. */
+const SECRET_KEY_QUALIFIERS = new Set(['private', 'api', 'access', 'secret', 'signing', 'encryption', 'master', 'auth', 'client']);
+
+/**
+ * Does this variable name say its value is a credential?
+ *
+ * The last word decides, because that is what the variable holds: `SMTP_PASSWORD` is a
+ * password, while `PASSWORD_MIN_LENGTH`, `TOKEN_TTL` and `DB_PASSWORD_FILE` are a number, a
+ * duration and a path. Matching the word anywhere flagged `SECRET_MANAGER_REGION`, and a
+ * rule that fires on region names gets an allow marker on every line within a week.
+ */
+export function isSecretName(name) {
+  const words = String(name)
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  // `API_KEY_2`, `DB_PASSWORD_V2`: a numbered copy is still the same kind of value.
+  while (words.length > 1 && /^v?\d+$/.test(words.at(-1))) words.pop();
+  const last = words.at(-1);
+  if (!last) return false;
+  if (SECRET_LAST_WORDS.has(last)) return true;
+  if (words.length > 1 && SECRET_LAST_WORDS_PREFIXED.has(last)) return true;
+  return last === 'key' && words.length > 1 && SECRET_KEY_QUALIFIERS.has(words.at(-2));
+}
+
+/**
+ * One dotenv line as `{ name, value }`, or null when it assigns nothing.
+ *
+ * Reads what dotenv reads: an optional `export`, `=` or `: `, a value in single, double or
+ * back quotes, and a trailing ` # comment` after an unquoted value. A `#` with no space
+ * before it stays part of the value, which is stricter than dotenv on purpose:
+ * `PASSWORD=abc#def` is more likely a password with a hash in it than a comment.
+ * The carriage return is dropped first: `.` does not match `\r`, so in a file saved on
+ * Windows no line matched as an assignment and every value passed unread.
+ */
+export function parseEnvAssignment(text) {
+  const line = String(text).replace(/\r$/, '');
+  const match = /^\s*(?:export\s+)?([A-Za-z_][\w.-]*)\s*(?:=|:(?=\s|$))\s*(.*)$/.exec(line);
+  if (!match) return null;
+  const raw = match[2];
+  const quote = raw[0];
+  if (quote === '"' || quote === "'" || quote === '`') {
+    for (let i = 1; i < raw.length; i++) {
+      if (raw[i] === '\\') {
+        i++;
+        continue;
+      }
+      if (raw[i] === quote) return { name: match[1], value: raw.slice(1, i) };
+    }
+    // No closing quote: a multi-line value. Its first line is enough to know it is one.
+    return { name: match[1], value: raw.slice(1) };
+  }
+  return { name: match[1], value: raw.replace(/(^|\s)#.*$/, '').trim() };
+}
+
+/**
+ * A value that cannot be a credential: nothing, a switch, a number, a duration, or a
+ * reference to a variable set somewhere else. `${DB_PASSWORD:-hunter2}` is not a
+ * reference, because its default is a value.
+ */
+function isHarmlessValue(value) {
+  const v = value.trim();
+  return (
+    v === '' ||
+    /^(true|false|yes|no|on|off)$/i.test(v) ||
+    /^-?\d+(\.\d+)?$/.test(v) ||
+    /^\d+(\.\d+)?\s*(ms|s|sec|m|min|h|d|w|y)$/i.test(v) ||
+    /^\$\{[A-Za-z_]\w*\}$/.test(v) ||
+    /^\$[A-Za-z_]\w*$/.test(v)
+  );
+}
+
+/** ENV_SECRET_VALUE hits in the added lines of committed env files: `{ path, line, rule }`, never the value. */
+export function scanEnvValues(files) {
+  const hits = [];
+  for (const [filePath, entries] of files) {
+    for (const { text, line } of entries) {
+      if (text.includes(ALLOW_MARKER)) continue;
+      const assignment = parseEnvAssignment(text);
+      if (assignment && isSecretName(assignment.name) && !isHarmlessValue(assignment.value)) {
+        hits.push({ path: filePath, line, rule: 'ENV_SECRET_VALUE' });
+      }
+    }
+  }
+  return hits;
+}
+
+/**
+ * A listed path as git writes it: forward slashes, no leading `./`. Returns null for a
+ * path that cannot name a file in this repository (absolute, a drive letter, `..`).
+ */
+function normalizeListedPath(entry) {
+  const cleaned = path.posix.normalize(entry.trim().replace(/\\/g, '/')).replace(/^(\.\/)+/, '');
+  if (cleaned === '' || cleaned === '.' || cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned)) return null;
+  if (cleaned === '..' || cleaned.startsWith('../')) return null;
+  return cleaned;
+}
+
+const NASO_CONFIG = path.join('.naso', 'config.json');
+const toPosix = (p) => p.split(path.sep).join('/');
+
+/**
+ * The gate's settings from `.naso/config.json`: `{ committedEnvFiles: Set, problems: [] }`.
+ *
+ * In a linked worktree of a repository that keeps `.naso/` out of git, the worktree has no
+ * config. The hook already runs the main checkout's toolset there, so the main checkout's
+ * config is read too; otherwise a listed file commits in one checkout and is refused in
+ * every worktree. `problems` are said, never fatal: a config the gate cannot read lists
+ * nothing, so every env file is refused by name, which is the safe way to be wrong.
+ */
+export async function gateConfig(cwd) {
+  const { root, common } = await repoContext(cwd);
+  let file = path.join(root, NASO_CONFIG);
+  if (!(await pathExists(file)) && common && path.basename(common) === '.git') {
+    const main = path.join(path.dirname(common), NASO_CONFIG);
+    if (await pathExists(main)) file = main;
+  }
+  const shown = toPosix(path.relative(root, file)) || NASO_CONFIG;
+  const result = { committedEnvFiles: new Set(), problems: [] };
+
+  let text;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch {
+    return result;
+  }
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    // Not the parser's message: newer Node quotes the text around the error, and this file
+    // is one a person may have pasted a value into by mistake.
+    result.problems.push(`${shown} is not valid JSON, so no env file is treated as committed on purpose`);
+    return result;
+  }
+  if (!config || typeof config !== 'object') return result;
+
+  const listed = config.secrets?.committedEnvFiles;
+  if (listed === undefined) {
+    for (const [key, value] of Object.entries(config)) {
+      if (value && typeof value === 'object' && value.secrets?.committedEnvFiles !== undefined) {
+        result.problems.push(`${shown}: "${key}".secrets is not read; move "secrets" to the top level`);
+      }
+    }
+    return result;
+  }
+  if (!Array.isArray(listed)) {
+    result.problems.push(`${shown}: secrets.committedEnvFiles must be a list of paths`);
+    return result;
+  }
+  for (const entry of listed) {
+    const normalized = typeof entry === 'string' ? normalizeListedPath(entry) : null;
+    if (normalized) result.committedEnvFiles.add(normalized);
+    else result.problems.push(`${shown}: secrets.committedEnvFiles has ${JSON.stringify(entry)}, which is not a path inside the repository`);
+  }
+  return result;
+}
+
+/**
+ * Key shapes and ENV_SECRET_VALUE over the staged lines of committed env files.
+ *
+ * A file renamed onto a listed path is read whole, which is what a rename needs: its
+ * values were never read under this name. That holds because the pathspec names only
+ * paths this commit adds or changes, never the rename's source, so git cannot pair the two
+ * and shows the file as added. Put deleted paths in the pathspec and a rename shows no
+ * added lines at all.
+ */
+async function scanCommittedEnvFiles(cwd, paths) {
+  const res = await run(
+    'git',
+    ['-c', 'core.quotePath=false', 'diff', '--cached', '-U0', '--', ...paths.map((p) => `:(literal)${p}`)],
+    { cwd },
+  );
+  if (!res.ok) return [];
+  const files = parseAddedLines(res.stdout);
+  return [...scanAddedLines(files), ...scanEnvValues(files)];
 }
 
 // ---------------------------------------------------------------------------
@@ -292,22 +488,34 @@ async function runStep(name, cmd, args, cwd) {
  * Findings report path, line and rule name only — never the matched text — so a
  * warning is safe to paste into a chat, a CI log, or a bug report.
  */
-async function scanSecrets(cwd, paths, staged) {
+async function scanSecrets(cwd, paths, staged, committedEnvFiles = new Set()) {
   const blocks = [];
 
-  if (!staged) return { blocks };
+  if (!staged) return { blocks, envFiles: [] };
 
   for (const p of paths) {
     for (const rule of classifySecretPath(p)) {
+      // A listed file is read line by line below instead of refused by name.
+      if (rule === 'ENV_FILE' && committedEnvFiles.has(p)) continue;
       if (BLOCKING_SECRET_RULES.has(rule)) blocks.push({ path: p, rule });
     }
   }
 
-  for (const hit of await scanStagedContent(cwd)) {
+  const envFiles = paths.filter((p) => committedEnvFiles.has(p));
+  const contentHits = [
+    ...(await scanStagedContent(cwd)),
+    ...(envFiles.length > 0 ? await scanCommittedEnvFiles(cwd, envFiles) : []),
+  ];
+  // Both scans read the listed files' changed lines, so a key shape there comes back twice.
+  const seen = new Set();
+  for (const hit of contentHits) {
+    const key = `${hit.path}\0${hit.line}\0${hit.rule}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     blocks.push({ path: hit.path, rule: hit.rule, line: hit.line });
   }
 
-  return { blocks };
+  return { blocks, envFiles };
 }
 
 /** The warn-only path rules, grouped for display. */
@@ -661,7 +869,13 @@ async function runSecrets(cwd, staged, prefixes, strictScope) {
     return false;
   }
 
-  const { blocks } = await scanSecrets(cwd, paths, staged);
+  const settings = staged ? await gateConfig(cwd) : { committedEnvFiles: new Set(), problems: [] };
+  for (const problem of settings.problems) {
+    console.log(`## ${problem}\n`);
+    record('Secrets config', 'warn', problem);
+  }
+
+  const { blocks, envFiles } = await scanSecrets(cwd, paths, staged, settings.committedEnvFiles);
 
   if (blocks.length > 0) {
     console.log('## BLOCKING — high-confidence secret rule match\n');
@@ -672,9 +886,16 @@ async function runSecrets(cwd, staged, prefixes, strictScope) {
       'Next: unstage the file and move the value to a deployment secret store.\n' +
         '      Path and rule only are shown; the matched text is never printed.\n',
     );
+    if (blocks.some((b) => b.rule === 'ENV_FILE')) {
+      console.log(
+        'An env file your team commits on purpose can be listed in .naso/config.json as\n' +
+          '"secrets": { "committedEnvFiles": ["<path>"] }; its added lines are then checked instead.\n',
+      );
+    }
     record('Secrets', 'fail', `${blocks.length} blocking finding(s)`);
   } else {
-    record('Secrets', 'pass', `${plural(paths.length, 'path')} checked`);
+    const read = envFiles.length > 0 ? `, ${plural(envFiles.length, 'committed env file')} read line by line` : '';
+    record('Secrets', 'pass', `${plural(paths.length, 'path')} checked${read}`);
   }
 
   for (const { guidance, files } of await secretWarnings(paths)) {
