@@ -326,6 +326,18 @@ The hook resolves `.naso/tooling/validate.mjs` from `git rev-parse --show-toplev
 
 Git never copies `.git/hooks`, so a fresh clone has no hook. Where `.naso/` is committed, `npx naso-dev refresh` installs it, and at the version already vendored changes nothing else. The briefing and `doctor` name the same command.
 
+### What the secret check reads
+
+On every commit the hook reads two things in the staged files.
+
+**File names.** It refuses `.env*` files (except `.env.example`, `.env.sample`, `.env.template` and `.env.dist`), files ending in `.pem`, `.p12`, `.pfx` or `.key`, and SSH private keys named `id_rsa*` or `id_ed25519*`. A path with `secret`, `credential`, `private-key`, `api-key` or a similar word in it is shown as a warning and does not block.
+
+**Added lines, in every file.** It refuses a line that holds one of these key formats: a PEM private key block, an AWS access key ID (`AKIA…`), a Stripe secret key (`sk_live_…`, `sk_test_…`), a GitHub personal access token (`ghp_…`) or a Slack token (`xox…`). Lockfiles are skipped. Only added lines are read, so a commit is not blamed for what is already in history.
+
+A finding shows `path:line  RULE` and never the matched text. Put `naso-allow-secret` on a line to skip it, for a test fixture for example.
+
+That is all it reads. A password in a string in your code, or a key in a format not on that list, gets through, so keep a full scanner such as gitleaks in CI or a pre-push hook. Widening the check is tracked in [#7](https://github.com/MrVal042/naso-dev/issues/7).
+
 ### Env files you commit on purpose
 
 The hook refuses any `.env*` file by name, except `.env.example`, `.env.sample`, `.env.template` and `.env.dist`. If your team commits `.env.development` or `.env.staging` because your infrastructure reads them, list them in `.naso/config.json`:
@@ -342,6 +354,10 @@ The hook refuses any `.env*` file by name, except `.env.example`, `.env.sample`,
 - `ENV_SECRET_VALUE`: a value under a name whose last word says it is a credential, such as `SMTP_PASSWORD`, `JWT_SECRET`, `SENTRY_AUTH_TOKEN`, `STRIPE_SECRET_KEY`, `AWS_ACCESS_KEY` or `DB_PASS`. `PASSWORD_MIN_LENGTH`, `TOKEN_TTL`, `DB_PASSWORD_FILE` and `STRIPE_PUBLISHABLE_KEY` are not credential names.
 
 These values pass: empty, `true`/`false`/`yes`/`no`/`on`/`off`, a number, a duration (`15m`, `30s`), a reference to another variable (`${DB_PASSWORD}`, `$DB_PASSWORD` or `${DB_PASSWORD:-}`), and a placeholder: a whole value in angle brackets (`<set in the vault>`), words only after `your-` or `your_` (`your-sentry-token`), `replace-me`, `replace_with_your_key`, `change-me`/`changeme`, or a run of `x` or `*`. A reference with a default, `${DB_PASSWORD:-hunter2}`, is a value, and so is a placeholder word followed or preceded by anything else: `change-me-a8f3kq` and `your-` plus a token are refused. `export`, quotes, `KEY: value`, a trailing ` # comment` and Windows line endings are read the way dotenv reads them. The report shows the file, line and rule, never the value. A line with `naso-allow-secret` on it is not checked.
+
+Names with a client-bundle prefix (`EXPO_PUBLIC_`, `NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`) are checked like any other. A value under `EXPO_PUBLIC_MAPS_API_KEY` ships inside the app, so the commit is the right moment to decide whether it should; add `naso-allow-secret` if it should.
+
+`docker run --env-file` does not strip a trailing ` # comment`, so in a file it reads, `VALUE # naso-allow-secret` makes the marker part of the value. Keep such values out of a file `docker run` reads, rather than marking them.
 
 A `.env*` file not on the list is still refused by name, and the refusal says how to list it. If `.naso/config.json` is not valid JSON, or `secrets` is not at the top level, the hook says so and lists nothing, so every env file is refused by name. In a linked worktree of a repository that keeps `.naso/` out of git, the hook reads the main checkout's list.
 

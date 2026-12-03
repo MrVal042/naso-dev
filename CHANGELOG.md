@@ -12,6 +12,7 @@
 - **A config the gate cannot use is reported.** If `.naso/config.json` is not valid JSON, or `secrets` sits inside another object, the hook says so. It lists nothing in that case, so every env file is refused by name.
 - **Worktrees read the main checkout's list** when `.naso/` is kept out of git, the same way the hook already runs the main checkout's toolset there.
 - **Running setup again keeps the list.** Setup used to rewrite `.naso/config.json` without it, so every listed file was refused again.
+- **The reference says what the secret check reads**: which file names it refuses, the key formats it looks for in every file, and what it does not catch.
 - The examples and the demo are regenerated with 2.1.0.
 
 ## 2.0.3
