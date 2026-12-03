@@ -695,3 +695,111 @@ test('running setup again keeps the committed env files the team listed', async 
     assert.deepEqual(after.secrets, { committedEnvFiles: ['.env.development'] });
   });
 });
+
+// ---------------------------------------------------------------------------
+// A credential assigned in code or config: SECRET_ASSIGNMENT
+// ---------------------------------------------------------------------------
+
+test('a value under a secret name in code, JSON, YAML, properties, shell or a Dockerfile is refused, and never printed', async () => {
+  await withGate(async ({ dir, commit }) => {
+    const v = PASSWORD_VALUE;
+    const files = {
+      'src/mail.ts': ['import nodemailer from "nodemailer";', `const SMTP_PASSWORD = "${v}";`, `const client = new Api({ apiKey: '${v}' });`, `this.authToken = \`${v}\`;`, `const smtpPassword: string = "${v}";`],
+      'app/settings.py': [`DB_PASSWORD = "${v}"`, `connect(host="db", db_password='${v}')`, `SECRET_KEY: str = "${v}"`],
+      'cmd/main.go': [`token := "${v}"`, `cfg := Config{ClientSecret: "${v}"}`],
+      'config/app.json': ['{', `  "x-api-key": "${v}",`, '  "name": "app"', '}'],
+      'deploy/values.yaml': ['db:', `  password: ${v}`, `  token: "${v}"`],
+      'src/main/resources/application.properties': [`spring.datasource.password=${v}`],
+      'scripts/deploy.sh': [`export REGISTRY_TOKEN=${v}`],
+      Dockerfile: ['FROM node:22', `ENV NPM_AUTH_TOKEN=${v}`],
+    };
+    for (const [file, lines] of Object.entries(files)) await put(dir, file, `${lines.join('\n')}\n`);
+    const res = await commit(...Object.keys(files));
+    assert.notEqual(res.code, 0, res.output);
+    assert.ok(!res.output.includes(v), `the value was printed:\n${res.output}`);
+    const expected = {
+      'src/mail.ts': [2, 3, 4, 5],
+      'app/settings.py': [1, 2, 3],
+      'cmd/main.go': [1, 2],
+      'config/app.json': [2],
+      'deploy/values.yaml': [2, 3],
+      'src/main/resources/application.properties': [1],
+      'scripts/deploy.sh': [1],
+      Dockerfile: [2],
+    };
+    for (const [file, lines] of Object.entries(expected)) {
+      for (const line of lines) {
+        assert.match(res.output, new RegExp(`${file.replace(/\./g, '\\.')}:${line}\\s+SECRET_ASSIGNMENT`), `${file}:${line}\n${res.output}`);
+      }
+    }
+    assert.doesNotMatch(res.output, /src\/mail\.ts:1\s/, res.output);
+    assert.doesNotMatch(res.output, /config\/app\.json:3\s/, res.output);
+  });
+});
+
+test('ordinary code with secret-sounding names commits: references, labels, keys, paths, short and placeholder values', async () => {
+  await withGate(async ({ dir, commit }) => {
+    const files = {
+      'src/auth.ts': [
+        'const password = process.env.DB_PASSWORD;',
+        'const token = await getToken();',
+        'const apiKey = config.apiKey;',
+        "const ACCESS_TOKEN = 'accessToken';",
+        "const REFRESH_TOKEN_KEY = '@app/refresh_token';",
+        "const passwordLabel = 'Enter your password';",
+        "if (password === 'hunter2hunter2') return;",
+        "const header = `Bearer ${token}`;",
+        "const authToken = `${prefix}${token}`;",
+        "const secret = '';",
+        "const token = 'dev';",
+        "const API_KEY = 'API_KEY';",
+        "const privateKey = '/etc/ssl/private/server.key';",
+        "const clientSecret = '<from the console>';",
+        "const password = null;",
+        "type Login = { password: string; token?: string };",
+        "export const PASSWORD_MIN_LENGTH = 12;",
+        "const TOKEN_TTL = '15m';",
+        "const secretMenuEnabled = 'yes';",
+        // A person's password in a form default or a user record is data, not configuration.
+        "const [form] = useState({ email: 'a@b.invalid', password: 'Test@12345' });",
+        "const devPassword = 'Test@12345';",
+        "user.confirmPassword = 'Test@12345';",
+        // Lowercase words are option values and names, not generated secrets.
+        "fetch(url, { credentials: 'same-origin' });",
+        "const csrfToken = 'csrf-token-cookie';",
+      ],
+      'scripts/seed-users.mjs': ["const SEED_ADMIN_SECRET = 'Adm1n-S3ed-2026';"],
+      'tooling/scripts/supabase-local-env.sh': ['STRIPE_SECRET_KEY=Lc4l-only-Str1pe'],
+      'dist/app.min.js': ['var a={apiToken:"Zx81Qw93Er47Ty"};'],
+      'app/settings.py': ['DB_PASSWORD = os.environ["DB_PASSWORD"]', 'SECRET_KEY = os.getenv("SECRET_KEY", "")', 'password = f"{user}:{pw}"'],
+      '.github/workflows/ci.yml': ['env:', '  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}', '  password: ${DB_PASSWORD}', '  token: {{ .Values.token }}'],
+      'openapi.yaml': ['password:', '  type: string', '  format: password'],
+      'src/locales/en.json': ['{ "password": "Password", "token": "Access token, keep it safe" }'],
+      'README.md': ['```', 'DB_PASSWORD="my-very-secret-password"', '```'],
+      'src/__tests__/login.test.ts': ["login({ password: 'correct-horse-battery' });"],
+      'test/fixtures/users.json': ['{ "password": "correct-horse-battery" }'],
+      'scripts/run.sh': ['export DB_PASSWORD=$(vault read -field=pw secret/db)', 'API_TOKEN="${API_TOKEN:?set it}"'],
+      '.env.example': ['DB_PASSWORD="replace-with-a-long-one"'],
+    };
+    for (const [file, lines] of Object.entries(files)) await put(dir, file, `${lines.join('\n')}\n`);
+    const res = await commit(...Object.keys(files));
+    assert.equal(res.code, 0, res.output);
+    assert.doesNotMatch(res.output, /SECRET_ASSIGNMENT|ENV_SECRET_VALUE/, res.output);
+  });
+});
+
+test('naso-allow-secret skips an assignment in code, and a credential URL or key format is refused in any file', async () => {
+  await withGate(async ({ dir, commit }) => {
+    const url = ['postgres://app:', 'Wq8rZt2mXv', '@db.internal.invalid/app'].join('');
+    const googleKey = ['AI', 'za', 'SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q'].join('');
+    await put(dir, 'src/db.ts', [`const SEED_PASSWORD = "${PASSWORD_VALUE}"; // naso-allow-secret`, `export const DATABASE_URL = "${url}";`, `const mapsApiKey = "${googleKey}";`].join('\n') + '\n');
+    const res = await commit('src/db.ts');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /src\/db\.ts:2\s+URL_PASSWORD/, res.output);
+    assert.doesNotMatch(res.output, /src\/db\.ts:1\s/, res.output);
+    // One finding per line: the key format names what leaked, so the name rule stays quiet.
+    assert.match(res.output, /src\/db\.ts:3\s+GOOGLE_API_KEY/, res.output);
+    assert.doesNotMatch(res.output, /src\/db\.ts:3\s+SECRET_ASSIGNMENT/, res.output);
+    assert.ok(!res.output.includes('Wq8rZt2mXv') && !res.output.includes(googleKey), res.output);
+  });
+});

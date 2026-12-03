@@ -45,9 +45,11 @@ import {
   splitNul,
   parseArgs,
   run,
-  scanStagedContent,
+  stagedAddedLines,
   parseAddedLines,
   scanAddedLines,
+  isHarmlessValue,
+  LOCKFILE_PATTERN,
   ALLOW_MARKER,
   compareVersions,
   toolVersion,
@@ -160,13 +162,7 @@ const SECRET_KEY_QUALIFIERS = new Set(['private', 'api', 'access', 'secret', 'si
  * rule that fires on region names gets an allow marker on every line within a week.
  */
 export function isSecretName(name) {
-  const words = String(name)
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-  // `API_KEY_2`, `DB_PASSWORD_V2`: a numbered copy is still the same kind of value.
-  while (words.length > 1 && /^v?\d+$/.test(words.at(-1))) words.pop();
+  const words = nameWords(name);
   const last = words.at(-1);
   if (!last) return false;
   if (SECRET_LAST_WORDS.has(last)) return true;
@@ -204,39 +200,16 @@ export function parseEnvAssignment(text) {
   return { name: match[1], value: raw.replace(/(^|\s)#.*$/, '').trim() };
 }
 
-/**
- * A value that cannot be a credential: nothing, a switch, a number, a duration, a
- * reference to a variable set somewhere else, or a placeholder. `${DB_PASSWORD:-hunter2}`
- * is not a reference, because its default is a value; `${DB_PASSWORD:-}` is.
- *
- * Placeholders pass because a committed env file is mostly a template for the values that
- * live elsewhere: across the `.env*` templates we sampled, `<set in vault>` and
- * `your-sentry-token` were most of what a secret name held. Refusing them would put an
- * allow marker on every such line, and a marker on every line hides the one real value.
- * The test is the whole value, not a word inside it: `hunter2-your` is a password.
- */
-function isHarmlessValue(value) {
-  const v = value.trim();
-  return (
-    v === '' ||
-    /^(true|false|yes|no|on|off)$/i.test(v) ||
-    /^-?\d+(\.\d+)?$/.test(v) ||
-    /^\d+(\.\d+)?\s*(ms|s|sec|m|min|h|d|w|y)$/i.test(v) ||
-    /^\$\{[A-Za-z_]\w*(:?-)?\}$/.test(v) ||
-    /^\$[A-Za-z_]\w*$/.test(v) ||
-    isPlaceholder(v)
-  );
-}
-
-// Words only, to the end: `your-sentry-token` is a placeholder, `your-a8f3kq` is a token
-// someone typed after the placeholder's first word.
-function isPlaceholder(v) {
-  return (
-    /^<[^<>]*>$/.test(v) ||
-    /^your([-_ ][a-z]+)+$/i.test(v) ||
-    /^(replace|change)[-_ ]?(me|with|this)([-_ ][a-z]+)*$/i.test(v) ||
-    /^(x{3,}|\*{3,})$/i.test(v)
-  );
+/** `smtpPassword`, `SMTP_PASSWORD` and `spring.mail.password` as `['smtp', 'password']`-style words. */
+function nameWords(name) {
+  const words = String(name)
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  // `API_KEY_2`, `DB_PASSWORD_V2`: a numbered copy is still the same kind of value.
+  while (words.length > 1 && /^v?\d+$/.test(words.at(-1))) words.pop();
+  return words;
 }
 
 /** ENV_SECRET_VALUE hits in the added lines of committed env files: `{ path, line, rule }`, never the value. */
@@ -249,6 +222,127 @@ export function scanEnvValues(files) {
       if (assignment && isSecretName(assignment.name) && !isHarmlessValue(assignment.value)) {
         hits.push({ path: filePath, line, rule: 'ENV_SECRET_VALUE' });
       }
+    }
+  }
+  return hits;
+}
+
+// ---------------------------------------------------------------------------
+// A credential assigned in code or config
+// ---------------------------------------------------------------------------
+//
+// The key formats catch a secret by its shape. A password has no shape, so the name has to
+// say it: `SMTP_PASSWORD = "…"` in a TypeScript file is the same leak as in an env file.
+// This rule reads every changed file, so a false positive here costs more than anywhere
+// else in the gate: a rule that fires on ordinary code is a rule people learn to skip.
+// Hence the long list of what passes, each item a shape seen in real repositories.
+
+/**
+ * Paths whose values are not credentials by design: tests and fixtures hold fake ones,
+ * translations hold the word "Password", docs hold examples. Env files have their own
+ * rules. The key formats still read all of these; only the name-and-value rule skips them.
+ */
+const ASSIGNMENT_SKIP = [
+  /(^|\/)\.naso\//,
+  /\.(md|mdx|markdown|txt|rst|adoc|snap|map|svg|lock|min\.js|min\.css)$/i,
+  /(^|\/)(__tests__|__mocks__|__fixtures__|tests?|specs?|fixtures?|mocks?|e2e|cypress|stories|testdata|test-data)\//i,
+  /\.(test|spec|stories|story|e2e|cy)\.[a-z0-9]+$/i,
+  /(^|\/)test_[^/]*\.py$/i,
+  /_test\.(go|py)$/i,
+  /(^|\/)(locales?|i18n|l10n|translations?|lang)\//i,
+];
+
+/**
+ * A word in the path that says its accounts are made up: seed and bootstrap scripts, e2e
+ * runs, local setup, demos. In the dry run these held most of the passwords in code, each a
+ * local test account, and a file of fourteen accounts would need fourteen allow markers.
+ */
+const MADE_UP_PATH_WORDS = new Set(['seed', 'seeds', 'seeder', 'seeders', 'seeding', 'e2e', 'bootstrap', 'local', 'demo', 'demos', 'sample', 'samples', 'example', 'examples', 'mock', 'mocks', 'fixture', 'fixtures', 'stub', 'stubs', 'fake', 'fakes', 'storybook']);
+
+/** Words that, before `password`, make it a field of a user record or a form, not configuration. */
+const USER_FIELD_WORDS = new Set(['confirm', 'confirmation', 'new', 'old', 'current', 'previous', 'wrong', 'reset', 'repeat', 'retype', 'dev', 'test', 'demo', 'default', 'user', 'admin', 'initial', 'temp', 'temporary', 'my', 'your', 'the', 'sample', 'example']);
+const PASSWORD_WORDS = new Set(['password', 'passwd', 'passphrase', 'pass', 'pwd']);
+
+/**
+ * `password`, `confirmPassword`, `devPassword`: a person's password in a form default or a
+ * user record. Those are what login screens and seed data are made of, and refusing them
+ * made the rule fire on every auth screen in the dry run. `smtpPassword`, `DB_PASSWORD` and
+ * `spring.datasource.password` name a system's password, which is configuration, and are read.
+ */
+function isUserPasswordField(filePath, name) {
+  // In a config file, `db:\n  password: …` is the database's password: the parent key says whose.
+  if (CONFIG_FILE.test(filePath) || UNQUOTED_ASSIGNMENT_FILE.test(filePath)) return false;
+  const words = nameWords(name);
+  if (!PASSWORD_WORDS.has(words.at(-1))) return false;
+  return words.slice(0, -1).every((word) => USER_FIELD_WORDS.has(word));
+}
+
+function isMadeUpPath(filePath) {
+  return GENERATED_DIR_PATTERN.test(filePath) || filePath.toLowerCase().split(/[/._-]+/).some((word) => MADE_UP_PATH_WORDS.has(word));
+}
+
+/** Configuration, where every key is a setting rather than a field of some record. */
+const CONFIG_FILE = /\.(ya?ml|json|jsonc|json5|toml|xml|plist|tf|tfvars|hcl)$/i;
+
+/** Files where `NAME=value` with no quotes is an assignment: shell, properties, ini, Dockerfile. */
+const UNQUOTED_ASSIGNMENT_FILE = /(\.(sh|bash|zsh|properties|ini|cfg|conf)$|(^|\/)(Dockerfile|Containerfile)([.-][^/]*)?$)/i;
+
+/**
+ * `name = "value"`, `name: 'value'`, `"name": "value"`, `name := "value"` and
+ * `name: string = "value"`: a name, then a string literal. Comparisons (`==`, `===`, `!=`),
+ * arrows and anything not a literal (`process.env.X`, a call, `f"…"`) do not match.
+ */
+const QUOTED_ASSIGNMENT =
+  /(?<![\w$-])(["']?)([A-Za-z_$][\w$.-]*)\1(?:\s*:\s*[A-Za-z_][\w[\]., |<>?]*?)?\s*(?::(?![:=])|:=|(?<![=!<>:])=(?![=>~]))\s*(["'`])((?:\\.|(?!\3)[^\\])*)\3/g;
+
+/** The assignments a changed line makes, as `{ name, value }`. */
+function lineAssignments(filePath, text) {
+  const found = [...text.matchAll(QUOTED_ASSIGNMENT)].map((m) => ({ name: m[2], value: m[4], quote: m[3] }));
+  if (/\.ya?ml$/i.test(filePath)) {
+    // An unquoted YAML scalar. Flow collections, anchors, tags and block scalars are not values.
+    const m = /^\s*(?:-\s+)?([A-Za-z_][\w.-]*)\s*:\s+(?!["'{[&*!|>])(.+?)\s*(?:\s#.*)?$/.exec(text);
+    if (m) found.push({ name: m[1], value: m[2] });
+  }
+  if (UNQUOTED_ASSIGNMENT_FILE.test(filePath)) {
+    const assignment = parseEnvAssignment(text.replace(/^\s*(?:ENV|ARG)\s+/, ''));
+    if (assignment) found.push(assignment);
+  }
+  return found;
+}
+
+/**
+ * A value in code that is not a credential, beyond what passes in an env file: too short
+ * to be a live key, prose, an interpolation, an environment variable's name, a path or URL
+ * (URL_PASSWORD judges those), or a value that repeats its own name, which is how storage
+ * keys and labels look: `ACCESS_TOKEN = 'accessToken'`, `REFRESH_TOKEN_KEY = '@app/refresh_token'`.
+ */
+function isHarmlessCodeValue(name, value, quote) {
+  const v = value.trim();
+  if (isHarmlessValue(v) || v.length < 8 || /\s/.test(v)) return true;
+  if (/\$\{|\{\{|#\{|%\(|%s|^\$\(/.test(v) || (quote === '`' && v.includes('${'))) return true;
+  if (/^(null|none|nil|undefined)$/i.test(v) || /^[A-Z][A-Z0-9_]*$/.test(v)) return true;
+  // Lowercase words with no digit: `same-origin` (fetch's `credentials`), a cookie name, a
+  // `sk_test_local_placeholder` stub. A generated secret mixes in digits or capitals.
+  if (/^[a-z]+([._:-][a-z]+)*$/.test(v)) return true;
+  if (/^(\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(v) || /\.(pem|key|crt|cer|json|p12|pfx|txt|ya?ml)$/i.test(v)) return true;
+  const words = nameWords(name);
+  const telling = words.at(-1) === 'key' && words.length > 1 ? words.at(-2) : words.at(-1);
+  return Boolean(telling) && v.toLowerCase().includes(telling);
+}
+
+/** SECRET_ASSIGNMENT hits in the added lines of every changed file but env files, never the value. */
+export function scanCodeAssignments(files) {
+  const hits = [];
+  for (const [filePath, entries] of files) {
+    if (LOCKFILE_PATTERN.test(filePath) || ENV_FILE.test(filePath)) continue;
+    if (ASSIGNMENT_SKIP.some((pattern) => pattern.test(filePath)) || isMadeUpPath(filePath)) continue;
+    for (const { text, line } of entries) {
+      if (text.includes(ALLOW_MARKER)) continue;
+      const leaked = lineAssignments(filePath, text).some(
+        ({ name, value, quote }) =>
+          isSecretName(name) && !isUserPasswordField(filePath, name) && !isHarmlessCodeValue(name, value, quote),
+      );
+      if (leaked) hits.push({ path: filePath, line, rule: 'SECRET_ASSIGNMENT' });
     }
   }
   return hits;
@@ -520,15 +614,20 @@ async function scanSecrets(cwd, paths, staged, committedEnvFiles = new Set()) {
   }
 
   const envFiles = paths.filter((p) => committedEnvFiles.has(p));
+  const added = await stagedAddedLines(cwd);
   const contentHits = [
-    ...(await scanStagedContent(cwd)),
+    ...scanAddedLines(added),
+    ...scanCodeAssignments(added),
     ...(envFiles.length > 0 ? await scanCommittedEnvFiles(cwd, envFiles) : []),
   ];
   // Both scans read the listed files' changed lines, so a key shape there comes back twice.
+  // A key format names what leaked more exactly than its variable's name, so it wins the line.
   const seen = new Set();
+  const shaped = new Set(contentHits.filter((h) => h.rule !== 'SECRET_ASSIGNMENT').map((h) => `${h.path}\0${h.line}`));
   for (const hit of contentHits) {
     const key = `${hit.path}\0${hit.line}\0${hit.rule}`;
     if (seen.has(key)) continue;
+    if (hit.rule === 'SECRET_ASSIGNMENT' && shaped.has(`${hit.path}\0${hit.line}`)) continue;
     seen.add(key);
     blocks.push({ path: hit.path, rule: hit.rule, line: hit.line });
   }
