@@ -14,7 +14,10 @@ import { readFileSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { scanAddedLines } from '../tooling/lib.mjs';
-import { scanCodeAssignments } from '../tooling/validate.mjs';
+import { scanCodeAssignments, isTestPath } from '../tooling/validate.mjs';
+
+// As the gate does: in a test file these warn, everywhere else they refuse.
+const WARN_IN_TESTS = new Set(['JWT', 'URL_PASSWORD']);
 
 const args = process.argv.slice(2);
 const list = args.includes('--list');
@@ -54,8 +57,9 @@ for (const repo of repos) {
   for (const hit of hits) shaped.add(`${hit.path}:${hit.line}`);
   for (const hit of scanCodeAssignments(files)) if (!shaped.has(`${hit.path}:${hit.line}`)) hits.push(hit);
   for (const hit of hits) {
-    byRule[hit.rule] = (byRule[hit.rule] ?? 0) + 1;
-    if (list) console.log(`${path.basename(path.resolve(repo))}/${hit.path}:${hit.line}  ${hit.rule}`);
+    const label = WARN_IN_TESTS.has(hit.rule) && isTestPath(hit.path) ? `${hit.rule} (warn, test file)` : hit.rule;
+    byRule[label] = (byRule[label] ?? 0) + 1;
+    if (list) console.log(`${path.basename(path.resolve(repo))}/${hit.path}:${hit.line}  ${label}`);
   }
 }
 
