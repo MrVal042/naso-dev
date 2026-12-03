@@ -871,16 +871,117 @@ export function compareVersions(a, b) {
  */
 export const CONTENT_RULES = [
   { name: 'PEM_PRIVATE_KEY', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { name: 'AWS_ACCESS_KEY_ID', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
-  { name: 'STRIPE_SECRET_KEY', pattern: /\b(?:sk_live|sk_test)_[A-Za-z0-9]{16,}\b/ },
-  { name: 'GITHUB_TOKEN', pattern: /\bghp_[A-Za-z0-9]{36}\b/ },
+  { name: 'AWS_ACCESS_KEY_ID', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  // Paystack secret keys share Stripe's `sk_live_` and `sk_test_` prefixes, so this covers both.
+  { name: 'STRIPE_SECRET_KEY', pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
+  { name: 'GITHUB_TOKEN', pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b/ },
+  { name: 'GITLAB_TOKEN', pattern: /\bglpat-[A-Za-z0-9_-]{20,}/ },
+  { name: 'NPM_TOKEN', pattern: /\bnpm_[A-Za-z0-9]{36}\b/ },
   { name: 'SLACK_TOKEN', pattern: /\bxox[baprs]-/ },
+  // Firebase's client config files carry the app's API key by design, are generated, and are
+  // JSON or plist, where no allow marker can go. Every mobile app commits them.
+  {
+    name: 'GOOGLE_API_KEY',
+    pattern: /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/,
+    skipPath: /(^|\/)(google-services[^/]*\.json|GoogleService-Info[^/]*\.plist)$/i,
+  },
+  // Header and payload both start `eyJ`, the base64 of `{"`: a dotted pair of those is a token.
+  { name: 'JWT', test: (text) => [...text.matchAll(JWT_PATTERN)].some(([, payload]) => !isPublicJwt(payload)) },
+  { name: 'SENDGRID_API_KEY', pattern: /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/ },
+  // The API key SID. The account SID (`AC…`) is an identifier printed on every invoice, not a secret.
+  { name: 'TWILIO_API_KEY', pattern: /\bSK[0-9a-fA-F]{32}\b/ },
+  // `re_` is also how Python code names regexes: a key mixes cases and digits, an identifier does not.
+  {
+    name: 'RESEND_API_KEY',
+    test: (text) =>
+      [...text.matchAll(/\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}\b/g)].some(
+        ([key]) => /[a-z]/.test(key) && /[A-Z]/.test(key) && /\d/.test(key),
+      ),
+  },
+  { name: 'URL_PASSWORD', test: (text) => urlCredentials(text).some(isRealUrlPassword) },
 ];
+
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.(eyJ[A-Za-z0-9_-]{10,})\.[A-Za-z0-9_-]{10,}/g;
+
+/**
+ * A JWT meant to ship in client code: a Supabase anon key (`"role": "anon"`), or one of the
+ * keys every local Supabase prints (`"iss": "supabase-demo"`). Their payload says so, so it
+ * is decoded, read for those two fields and dropped; it is never printed. Every app built on
+ * Supabase commits its anon key, and the dry run that tested this rule found nothing else.
+ */
+function isPublicJwt(payload) {
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return claims?.role === 'anon' || claims?.iss === 'supabase-demo';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `scheme://user:password@host` in a line, as `{ user, password, host }`.
+ * Only the password is judged; nothing here is ever printed.
+ */
+function urlCredentials(text) {
+  return [...text.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/([^\s:/@'"`<>]*):([^\s@/'"`]+)@([^\s/:'"`?#]+)/gi)].map(
+    ([, user, password, host]) => ({ user, password, host }),
+  );
+}
+
+/**
+ * Is this URL's password a real one? Connection strings fill READMEs, compose files and CI
+ * configs with `postgres:postgres@db`, `user:password@`, `${DB_PASSWORD}` and localhost, and
+ * a rule that refused those would be switched off in a day. A password that is a
+ * reference, a placeholder, a stock word, the user name again, or one for this machine or
+ * an example domain passes.
+ */
+function isRealUrlPassword({ user, password, host }) {
+  if (isHarmlessValue(password) || password === user) return false;
+  if (/^(password|passwd|pass|pwd|secret|token|changeme|example|test|guest|admin|root)$/i.test(password)) return false;
+  if (/^(%[sd]|\{.*\}|:\w+)$/.test(password)) return false;
+  if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)$/i.test(host)) return false;
+  return !/(^|\.)example\.(com|org|net)$/i.test(host);
+}
+
+/**
+ * A value that cannot be a credential: nothing, a switch, a number, a duration, a
+ * reference to a variable set somewhere else, or a placeholder. `${DB_PASSWORD:-hunter2}`
+ * is not a reference, because its default is a value; `${DB_PASSWORD:-}` is.
+ *
+ * Placeholders pass because a committed env file is mostly a template for the values that
+ * live elsewhere: across the `.env*` templates we sampled, `<set in vault>` and
+ * `your-sentry-token` were most of what a secret name held. Refusing them would put an
+ * allow marker on every such line, and a marker on every line hides the one real value.
+ * The test is the whole value, not a word inside it: `hunter2-your` is a password.
+ */
+export function isHarmlessValue(value) {
+  const v = value.trim();
+  return (
+    v === '' ||
+    /^(true|false|yes|no|on|off)$/i.test(v) ||
+    /^-?\d+(\.\d+)?$/.test(v) ||
+    /^\d+(\.\d+)?\s*(ms|s|sec|m|min|h|d|w|y)$/i.test(v) ||
+    /^\$\{[A-Za-z_]\w*(:?-)?\}$/.test(v) ||
+    /^\$[A-Za-z_]\w*$/.test(v) ||
+    isPlaceholder(v)
+  );
+}
+
+// Words only, to the end: `your-sentry-token` is a placeholder, `your-a8f3kq` is a token
+// someone typed after the placeholder's first word.
+function isPlaceholder(v) {
+  return (
+    /^<[^<>]*>$/.test(v) ||
+    /^your([-_ ][a-z]+)+$/i.test(v) ||
+    /^(replace|change)[-_ ]?(me|with|this)([-_ ][a-z]+)*$/i.test(v) ||
+    /^(x{3,}|\*{3,})$/i.test(v)
+  );
+}
 
 /** Escape hatch for a line that legitimately contains a secret-shaped string. */
 export const ALLOW_MARKER = 'naso-allow-secret';
 
-const LOCKFILE_PATTERN =
+export const LOCKFILE_PATTERN =
   /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb|bun\.lock|Cargo\.lock|go\.sum|composer\.lock|poetry\.lock|Pipfile\.lock|Podfile\.lock|packages\.lock\.json)$/i;
 
 /**
@@ -960,11 +1061,26 @@ export function scanAddedLines(files) {
     for (const { text, line } of entries) {
       if (text.includes(ALLOW_MARKER)) continue;
       for (const rule of CONTENT_RULES) {
-        if (rule.pattern.test(text)) hits.push({ path: filePath, line, rule: rule.name });
+        if (rule.skipPath?.test(filePath)) continue;
+        if (rule.test ? rule.test(text) : rule.pattern.test(text)) hits.push({ path: filePath, line, rule: rule.name });
       }
     }
+    const account = serviceAccountLine(entries);
+    if (account) hits.push({ path: filePath, line: account, rule: 'GCP_SERVICE_ACCOUNT' });
   }
   return hits;
+}
+
+/**
+ * The `"type": "service_account"` line of a Google service-account key file, when the same
+ * added lines also hold a private key. The PEM rule already refuses the key's line; this
+ * names what the file is, since the rest of it (client email, key id) tells an attacker
+ * where the key works. A template with an empty `private_key` is not a key file.
+ */
+function serviceAccountLine(entries) {
+  const type = entries.find(({ text }) => /"type"\s*:\s*"service_account"/.test(text) && !text.includes(ALLOW_MARKER));
+  if (!type) return null;
+  return entries.some(({ text }) => /"private_key"\s*:\s*"[^"]/.test(text)) ? type.line : null;
 }
 
 /**
@@ -1024,8 +1140,8 @@ export function unquoteGitPath(value) {
   return out;
 }
 
-/** Run the staged-diff content scan for a repository. */
-export async function scanStagedContent(cwd) {
+/** The staged diff's added lines, per file: what every content rule reads. */
+export async function stagedAddedLines(cwd) {
   // core.quotePath=false keeps `é.env` readable; unquoteGitPath handles the rest,
   // since a path with a quote or a control character is quoted whether or not you asked.
   const res = await run(
@@ -1033,8 +1149,12 @@ export async function scanStagedContent(cwd) {
     ['-c', 'core.quotePath=false', 'diff', '--cached', '-U0'],
     { cwd },
   );
-  if (!res.ok) return [];
-  return scanAddedLines(parseAddedLines(res.stdout));
+  return res.ok ? parseAddedLines(res.stdout) : new Map();
+}
+
+/** Run the staged-diff content scan for a repository. */
+export async function scanStagedContent(cwd) {
+  return scanAddedLines(await stagedAddedLines(cwd));
 }
 
 /**

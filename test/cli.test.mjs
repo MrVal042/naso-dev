@@ -380,3 +380,75 @@ test('config.json records the version setup ran with by that name, and doctor sa
     assert.match(doctor.stdout, /\.naso\/config\.json\s+setup ran with 1\.5\.0/);
   });
 });
+
+// Each fixture is assembled at run time, so this file holds no string a scanner reads as a key.
+const KEY_FIXTURES = {
+  GOOGLE_API_KEY: ['AI', 'za', 'SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q'].join(''),
+  JWT: ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'].join('.'),
+  GITHUB_TOKEN: ['github', 'pat', '11ABCDEFG0123456789abc', 'defghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123'].join('_'),
+  GITLAB_TOKEN: ['glpat', 'Ab3dEf6hIj9kLm2nOp5q'].join('-'),
+  NPM_TOKEN: ['npm', 'Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7d'].join('_'),
+  SENDGRID_API_KEY: ['SG', 'Ab3dEf6hIj9kLm2nOp5qRs', 'Tu8vWx1yZa4bCd7eFg0hIj3kLm6nOp9qRs2tUv5wXy8'].join('.'),
+  TWILIO_API_KEY: ['SK', '0123456789abcdef0123456789abcdef'].join(''),
+  RESEND_API_KEY: ['re', 'c1tpEyD8', 'NKFusih9vKVQknRAQfmFcWCv'].join('_'),
+  URL_PASSWORD: ['postgres://app:', 'Wq8rZt2mXv', '@db.internal.invalid:5432/app'].join(''),
+};
+
+test('every key format is refused in any file, by rule name and never by value', () => {
+  for (const [rule, value] of Object.entries(KEY_FIXTURES)) {
+    const files = new Map([['src/config.ts', [{ text: `const x = "${value}";`, line: 7 }]]]);
+    const hits = scanAddedLines(files);
+    assert.deepEqual(hits.map((h) => h.rule), [rule], `${rule}: ${JSON.stringify(hits)}`);
+    assert.equal(hits[0].line, 7);
+    assert.ok(!JSON.stringify(hits).includes(value), `${rule}: the value leaked into the report`);
+  }
+});
+
+/** A JWT with these claims, assembled here so the file holds none. */
+const jwt = (claims) =>
+  ['eyJhbGciOiJIUzI1NiJ9', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'].join('.');
+
+test('a JWT with a role other than anon is refused', () => {
+  const line = `const SERVICE_KEY = "${jwt({ iss: 'supabase', role: 'service_role' })}";`;
+  assert.deepEqual(scanAddedLines(new Map([['src/admin.ts', [{ text: line, line: 1 }]]])).map((h) => h.rule), ['JWT']);
+});
+
+test('the Firebase client config files may hold the app\'s Google API key; any other file may not', () => {
+  const line = { text: `  "current_key": "${KEY_FIXTURES.GOOGLE_API_KEY}"`, line: 18 };
+  for (const file of ['android/app/google-services.json', 'ios/App/GoogleService-Info.plist', 'ios/GoogleService-Info-prod.plist']) {
+    assert.deepEqual(scanAddedLines(new Map([[file, [line]]])), [], file);
+  }
+  assert.equal(scanAddedLines(new Map([['src/firebase.ts', [line]]])).length, 1);
+});
+
+test('near-misses of the key formats pass: identifiers, references, local and placeholder URLs', () => {
+  const lines = [
+    'import re_compile_patterns_for_everything from "./re";',
+    'const re_validate_inputs_beforehand = 1;',
+    'SKIP_0123456789abcdef0123456789abcdefXYZ',
+    'postgres://postgres:postgres@db:5432/app',
+    'postgres://app:${DB_PASSWORD}@db.internal.invalid/app',
+    'redis://:$REDIS_PASSWORD@cache:6379',
+    'postgres://app:Wq8rZt2mXv@localhost:5432/app',
+    'mongodb://user:password@cluster.example.com/db',
+    'https://user:<token>@git.example.invalid/repo.git',
+    'amqp://guest:****@rabbit:5672',
+    'see https://example.invalid/path?next=https://x.invalid',
+    'git@github.com:owner/repo.git',
+    'eyJhbGciOiJIUzI1NiJ9 alone is a header, not a token',
+    // A Supabase anon key ships in every client that uses Supabase.
+    `const SUPABASE_ANON_KEY = "${jwt({ iss: 'supabase', role: 'anon' })}";`,
+    `const LOCAL_SERVICE_KEY = "${jwt({ iss: 'supabase-demo', role: 'service_role' })}";`,
+  ].map((text, i) => ({ text, line: i + 1 }));
+  const hits = scanAddedLines(new Map([['src/a.ts', lines]]));
+  assert.deepEqual(hits, []);
+});
+
+test('a Google service-account file is refused by name of the rule, even before its key line', () => {
+  const account = `  "type": "${['service', 'account'].join('_')}",`;
+  const json = ['{', account, '  "project_id": "demo",', `  "private_key": "${['-----BEGIN', 'PRIVATE KEY-----\\nMIIE'].join(' ')}",`, '}'];
+  const hits = scanAddedLines(new Map([['keys/sa.json', json.map((text, i) => ({ text, line: i + 1 }))]]));
+  assert.ok(hits.some((h) => h.rule === 'GCP_SERVICE_ACCOUNT' && h.line === 2), JSON.stringify(hits));
+  const template = ['{', account, '  "private_key": ""', '}'];
+  assert.deepEqual(scanAddedLines(new Map([['sa.example.json', template.map((text, i) => ({ text, line: i + 1 }))]])), []);
+});
