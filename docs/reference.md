@@ -56,10 +56,10 @@ A first run in a NestJS API with a `package.json`, shortened. Your branch, count
 ```text
 $ npx naso-dev@latest --save-dev
 Need to install the following packages:
-naso-dev@2.1.0
+naso-dev@2.2.0
 Ok to proceed? (y) y
 
-NASO 2.1.0  /path/to/acme-api
+NASO 2.2.0  /path/to/acme-api
 
 ## This repository
 
@@ -116,7 +116,7 @@ The plan for acme-api  nothing is written until you accept
   package.json             changed  (devDependencies, by npm, last)
   package-lock.json        changed  (by npm, with node_modules/)
 
-  Last, `npm install --save-dev naso-dev@2.1.0`, the only step that uses the network.
+  Last, `npm install --save-dev naso-dev@2.2.0`, the only step that uses the network.
 
 ◆  Write these files and install the hook?
    ● Accept (write exactly the files listed above)
@@ -138,7 +138,7 @@ The plan for acme-api  nothing is written until you accept
 ✓ eslint.config.mjs: added .naso/ to its ignores, so ESLint leaves the toolset alone
 ✓ pre-commit hook: installed (.git/hooks/pre-commit)
 ✓ git: .naso/ and AGENTS.md are yours to commit (--track)
-✓ devDependencies: added naso-dev with `npm install --save-dev naso-dev@2.1.0`
+✓ devDependencies: added naso-dev with `npm install --save-dev naso-dev@2.2.0`
 
 ## Verify
 
@@ -332,11 +332,46 @@ On every commit the hook reads two things in the staged files.
 
 **File names.** It refuses `.env*` files (except `.env.example`, `.env.sample`, `.env.template` and `.env.dist`), files ending in `.pem`, `.p12`, `.pfx` or `.key`, and SSH private keys named `id_rsa*` or `id_ed25519*`. A path with `secret`, `credential`, `private-key`, `api-key` or a similar word in it is shown as a warning and does not block.
 
-**Added lines, in every file.** It refuses a line that holds one of these key formats: a PEM private key block, an AWS access key ID (`AKIA…`), a Stripe secret key (`sk_live_…`, `sk_test_…`), a GitHub personal access token (`ghp_…`) or a Slack token (`xox…`). Lockfiles are skipped. Only added lines are read, so a commit is not blamed for what is already in history.
+**Key formats, in the added lines of every file.** It refuses a line that holds:
 
-A finding shows `path:line  RULE` and never the matched text. Put `naso-allow-secret` on a line to skip it, for a test fixture for example.
+| Rule | What it is |
+| --- | --- |
+| `PEM_PRIVATE_KEY` | a `-----BEGIN … PRIVATE KEY-----` block |
+| `AWS_ACCESS_KEY_ID` | `AKIA…` or `ASIA…` |
+| `STRIPE_SECRET_KEY` | `sk_live_…`, `sk_test_…`, `rk_live_…`; Paystack secret keys use the same prefixes |
+| `GITHUB_TOKEN` | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_` tokens |
+| `GITLAB_TOKEN` | `glpat-…` |
+| `NPM_TOKEN` | `npm_…` |
+| `SLACK_TOKEN` | `xoxb-`, `xoxp-` and the other `xox…-` tokens |
+| `GOOGLE_API_KEY` | `AIza…`, except in Firebase's own `google-services.json` and `GoogleService-Info.plist`, which carry the app's key by design and cannot hold a marker |
+| `JWT` | a signed JSON Web Token, except a Supabase anon key (`"role": "anon"`) or a local Supabase key (`"iss": "supabase-demo"`), which ship in client code; the payload is read for those two fields only |
+| `SENDGRID_API_KEY` | `SG.….…` |
+| `TWILIO_API_KEY` | `SK` and 32 hex digits. The account SID (`AC…`) is an identifier, not a secret |
+| `RESEND_API_KEY` | `re_…_…`, mixed case with digits, so a Python name such as `re_compile_patterns` passes |
+| `URL_PASSWORD` | a password in a URL, `scheme://user:password@host`. It passes when the password is a reference (`${DB_PASSWORD}`, `$PW`), a placeholder (`<token>`, `****`), a stock word (`password`, `secret`, `guest`, …) or the user name again (`postgres:postgres@db`), and when the host is `localhost`, `127.0.0.1`, `host.docker.internal` or an `example.com` domain |
+| `GCP_SERVICE_ACCOUNT` | a Google service-account key file: `"type": "service_account"` with a non-empty `"private_key"` |
 
-That is all it reads. A password in a string in your code, or a key in a format not on that list, gets through, so keep a full scanner such as gitleaks in CI or a pre-push hook. Widening the check is tracked in [#7](https://github.com/MrVal042/naso-dev/issues/7).
+Lockfiles are skipped. Only added lines are read, so a commit is not blamed for what is already in history.
+
+**A value under a secret name, in code and config: `SECRET_ASSIGNMENT`.** A password has no format, so its name has to say what it is. The hook reads the same names as `ENV_SECRET_VALUE` (below): a name whose last word is `password`, `passwd`, `passphrase`, `secret`, `token` or `credential`, `pass` or `pwd` after another word, or `key` after `api`, `access`, `private`, `secret`, `signing`, `encryption`, `master`, `auth` or `client`. It refuses one of those given a string:
+
+- `SMTP_PASSWORD = "…"`, `apiKey: '…'`, `token := "…"`, `db_password: str = "…"` in JavaScript, TypeScript, Python, Go, Ruby, Kotlin and similar
+- `"client_secret": "…"` in JSON, `password: …` in YAML
+- `spring.datasource.password=…` in `.properties`, `.ini`, `.cfg` and `.conf` files, `export TOKEN=…` in shell scripts, `ENV TOKEN=…` in a Dockerfile
+
+Only literals are read. `process.env.X`, `os.environ[…]`, a function call, an f-string, `${{ secrets.X }}` and `{{ .Values.x }}` are references and pass. These values pass too: everything that passes in an env file, anything shorter than 8 characters, text with a space in it, an interpolation, lowercase words (`same-origin`, `csrf-token`), an environment variable's name (`API_KEY`), a path or a URL, and a value that repeats its own name, the way storage keys and labels do (`ACCESS_TOKEN = 'accessToken'`).
+
+It does not read:
+
+- tests, fixtures, mocks, stories and translations (`test/`, `__tests__/`, `*.test.*`, `*.spec.*`, `fixtures/`, `locales/`, `i18n/`, …), documentation (`.md`, `.txt`, …), build output (`dist/`, `build/`, …) and minified files;
+- a file whose path has `seed`, `bootstrap`, `e2e`, `local`, `demo`, `sample`, `example`, `mock` or `fake` as a word, such as `scripts/seed-users.mjs`, since its accounts are made up;
+- in source code, a person's password in a form or a user record: `password`, `confirmPassword`, `newPassword`, `devPassword`. `smtpPassword` and `DB_PASSWORD` name a system's password and are read. In a config file every key is read, `password` included.
+
+The key formats still read all of these files.
+
+A finding shows `path:line  RULE` and never the matched text. When a line matches a key format and a secret name both, only the key format is shown. Put `naso-allow-secret` on a line to skip it, in a comment if the language has them.
+
+The gate catches the common cases at commit time and is not a full scanner. A key in a format it does not know, under a name that does not say what it is, gets through. Keep gitleaks or similar in CI or a pre-push hook.
 
 ### Env files you commit on purpose
 
