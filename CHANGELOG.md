@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+
+- **Env files a team commits on purpose.** List them in `.naso/config.json` as `"secrets": { "committedEnvFiles": [".env.development", …] }`. The hook no longer refuses a listed file by name. It reads the lines the commit adds instead, and the whole file when one is renamed onto a listed path. It refuses a known key format, and the new `ENV_SECRET_VALUE` rule refuses a value under a name whose last word says it is a credential (`SMTP_PASSWORD`, `JWT_SECRET`, `SENTRY_AUTH_TOKEN`, `STRIPE_SECRET_KEY`, `DB_PASS`). Empty values, `true`/`false`, numbers, durations, `${VAR}` references and placeholders (`<set in the vault>`, `your-token`, `changeme`) pass, and so do names such as `TOKEN_TTL` and `PASSWORD_MIN_LENGTH`. `export`, quotes, trailing comments and Windows line endings are read as dotenv reads them. The report shows file, line and rule, never the value. Until now the only way to change such a file was in a web editor, where nothing checked it.
+
+### Changed
+
+- **A refused env file says how to list it.** Any `.env*` file not on the list is still refused by name, and the refusal now names the setting.
+- **A config the gate cannot use is reported.** If `.naso/config.json` is not valid JSON, or `secrets` sits inside another object, the hook says so. It lists nothing in that case, so every env file is refused by name.
+- **Worktrees read the main checkout's list** when `.naso/` is kept out of git, the same way the hook already runs the main checkout's toolset there.
+- **Running setup again keeps the list.** Setup used to rewrite `.naso/config.json` without it, so every listed file was refused again.
+- The examples and the demo are regenerated with 2.1.0.
+
 ## 2.0.3
 
 ### Fixed

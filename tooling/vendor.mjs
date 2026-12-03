@@ -179,13 +179,16 @@ export async function vendoredVersion(repoRoot) {
  */
 export async function writeConfig(repoRoot, settings) {
   const file = configPath(repoRoot);
+  // `secrets` is written by a person, never by setup. Rewriting the file without it made a
+  // second setup run quietly refuse every env file the team had listed.
+  const secrets = (await readJSONFile(file))?.secrets;
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, renderConfig(settings), 'utf8');
+  await writeFile(file, renderConfig({ ...settings, secrets }), 'utf8');
   return file;
 }
 
 /** The exact text `writeConfig` writes, so a plan can show it before anything is written. */
-export function renderConfig({ version, now, track, hook, exclude = [] }) {
+export function renderConfig({ version, now, track, hook, exclude = [], secrets }) {
   // `setupVersion`, not `version`: refresh never rewrites this file, so after an upgrade a
   // field called "version" read as the toolset's and was reported as a mismatch.
   return `${JSON.stringify(
@@ -196,6 +199,7 @@ export function renderConfig({ version, now, track, hook, exclude = [] }) {
       hook,
       track,
       exclude: configuredExclusions({ exclude }),
+      ...(secrets === undefined ? {} : { secrets }),
     },
     null,
     2,

@@ -56,10 +56,10 @@ A first run in a NestJS API with a `package.json`, shortened. Your branch, count
 ```text
 $ npx naso-dev@latest --save-dev
 Need to install the following packages:
-naso-dev@2.0.3
+naso-dev@2.1.0
 Ok to proceed? (y) y
 
-NASO 2.0.3  /path/to/acme-api
+NASO 2.1.0  /path/to/acme-api
 
 ## This repository
 
@@ -116,7 +116,7 @@ The plan for acme-api  nothing is written until you accept
   package.json             changed  (devDependencies, by npm, last)
   package-lock.json        changed  (by npm, with node_modules/)
 
-  Last, `npm install --save-dev naso-dev@2.0.3`, the only step that uses the network.
+  Last, `npm install --save-dev naso-dev@2.1.0`, the only step that uses the network.
 
 ◆  Write these files and install the hook?
    ● Accept (write exactly the files listed above)
@@ -138,7 +138,7 @@ The plan for acme-api  nothing is written until you accept
 ✓ eslint.config.mjs: added .naso/ to its ignores, so ESLint leaves the toolset alone
 ✓ pre-commit hook: installed (.git/hooks/pre-commit)
 ✓ git: .naso/ and AGENTS.md are yours to commit (--track)
-✓ devDependencies: added naso-dev with `npm install --save-dev naso-dev@2.0.3`
+✓ devDependencies: added naso-dev with `npm install --save-dev naso-dev@2.1.0`
 
 ## Verify
 
@@ -318,13 +318,32 @@ npx naso-dev decisions audit           # what no longer holds; changes nothing
 | `.prettierignore`           | One `.naso/` line, only in a repository that uses Prettier, so `prettier --check .` leaves the toolset alone. Prettier does not read `.git/info/exclude`. |
 | `eslint.config.*` or `.eslintignore` | `{ ignores: ['.naso/'] }` as the first entry of a flat config's exported array, in its own quote style, or one `.naso/` line in `.eslintignore` for a legacy config, so `eslint .` does not report the vendored files' `eslint-disable` headers as unused. A config NASO cannot place the line in is left alone, and the plan says what to add. |
 | `.naso/tooling/VERSION`     | The version that copy was vendored from — the briefing stamp is compared against it.             |
-| `.naso/config.json`         | Per-repository setup choices: `setupVersion` (the version setup ran with; `refresh` never rewrites it), the mode, and any areas you excluded. |
+| `.naso/config.json`         | Per-repository setup choices: `setupVersion` (the version setup ran with; `refresh` never rewrites it), the mode, and any areas you excluded. Also the env files your team commits on purpose, if you list them (see [Env files you commit on purpose](#env-files-you-commit-on-purpose)); setup keeps that list when it runs again. |
 | `.git/hooks/pre-commit`     | Runs the secret, scope, format and lint checks on staged files and keeps the briefing current.   |
 | `.git/info/exclude`         | Keeps `.naso/`, `AGENTS.md` and a `CLAUDE.md` NASO created untracked locally (default mode), except a file git already tracks. Use `--track` to version them. |
 
 The hook resolves `.naso/tooling/validate.mjs` from `git rev-parse --show-toplevel`, so it runs identically from a clone, from the npx cache, or from a teammate's machine that never installed the package. If the vendored script is ever missing, the hook prints one loud line and lets the commit through rather than failing silently.
 
 Git never copies `.git/hooks`, so a fresh clone has no hook. Where `.naso/` is committed, `npx naso-dev refresh` installs it, and at the version already vendored changes nothing else. The briefing and `doctor` name the same command.
+
+### Env files you commit on purpose
+
+The hook refuses any `.env*` file by name, except `.env.example`, `.env.sample`, `.env.template` and `.env.dist`. If your team commits `.env.development` or `.env.staging` because your infrastructure reads them, list them in `.naso/config.json`:
+
+```json
+{
+  "secrets": { "committedEnvFiles": [".env.development", "apps/api/.env.staging"] }
+}
+```
+
+`secrets` goes at the top level of the file. Paths are relative to the repository root, one exact file each, with no globs; `\` and a leading `./` are accepted. A listed file is not refused by name. Instead the hook reads the lines the commit adds to it, or the whole file if it was renamed onto a listed path, and refuses:
+
+- a known key format (the same rules as every other file), and
+- `ENV_SECRET_VALUE`: a value under a name whose last word says it is a credential, such as `SMTP_PASSWORD`, `JWT_SECRET`, `SENTRY_AUTH_TOKEN`, `STRIPE_SECRET_KEY`, `AWS_ACCESS_KEY` or `DB_PASS`. `PASSWORD_MIN_LENGTH`, `TOKEN_TTL`, `DB_PASSWORD_FILE` and `STRIPE_PUBLISHABLE_KEY` are not credential names.
+
+These values pass: empty, `true`/`false`/`yes`/`no`/`on`/`off`, a number, a duration (`15m`, `30s`), a reference to another variable (`${DB_PASSWORD}`, `$DB_PASSWORD` or `${DB_PASSWORD:-}`), and a placeholder: a whole value in angle brackets (`<set in the vault>`), words only after `your-` or `your_` (`your-sentry-token`), `replace-me`, `replace_with_your_key`, `change-me`/`changeme`, or a run of `x` or `*`. A reference with a default, `${DB_PASSWORD:-hunter2}`, is a value, and so is a placeholder word followed or preceded by anything else: `change-me-a8f3kq` and `your-` plus a token are refused. `export`, quotes, `KEY: value`, a trailing ` # comment` and Windows line endings are read the way dotenv reads them. The report shows the file, line and rule, never the value. A line with `naso-allow-secret` on it is not checked.
+
+A `.env*` file not on the list is still refused by name, and the refusal says how to list it. If `.naso/config.json` is not valid JSON, or `secrets` is not at the top level, the hook says so and lists nothing, so every env file is refused by name. In a linked worktree of a repository that keeps `.naso/` out of git, the hook reads the main checkout's list.
 
 ## Commands
 

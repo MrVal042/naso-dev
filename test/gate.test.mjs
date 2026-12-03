@@ -472,3 +472,226 @@ test('validate does not type-check twice when the lint script is the type-check'
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Env files a team commits on purpose: secrets.committedEnvFiles
+// ---------------------------------------------------------------------------
+
+/** A repository with the vendored gate as its pre-commit hook. */
+async function withGate(fn) {
+  await withRepo(async (context) => {
+    await seedProject(context.dir, context.git);
+    await vendorTooling(context.dir);
+    const hook = path.join(context.dir, '.git', 'hooks', 'pre-commit');
+    await writeFile(hook, buildHookScript(), 'utf8');
+    await chmod(hook, 0o755);
+    const commit = async (...files) => {
+      await context.git('add', '--', ...files);
+      const res = await context.git('commit', '-m', 'env');
+      return { ...res, output: res.stdout + res.stderr };
+    };
+    await fn({ ...context, commit });
+  });
+}
+
+const listEnvFiles = (dir, files, extra = {}) =>
+  put(dir, '.naso/config.json', JSON.stringify({ ...extra, secrets: { committedEnvFiles: files } }, null, 2));
+
+// Assembled at run time so this file holds no assignment a scanner would read as a password.
+const PASSWORD_VALUE = ['dev', 'smtp', 'Pa55word', '7731'].join('-');
+
+test('a listed env file with names, empty values and references commits', async () => {
+  await withGate(async ({ dir, commit }) => {
+    // The config names one file with Windows separators and a leading ./: people copy
+    // paths out of Explorer, and git always reports forward slashes.
+    await listEnvFiles(dir, ['.env.development', '.\\config\\.env.staging']);
+    // CRLF on purpose: a file saved on Windows must read `SMTP_PASSWORD=` as empty, not as
+    // a value of one carriage return.
+    const lines = [
+      '# Shared by every developer; the infrastructure repository reads it too.',
+      'API_URL=https://dev.example.invalid',
+      'SMTP_PASSWORD=',
+      'SMTP_USER_PASSWORD=""',
+      'DB_PASSWORD=${DB_PASSWORD}',
+      'REDIS_TOKEN=$REDIS_TOKEN',
+      'TOKEN_TTL=15m',
+      'SESSION_SECRET_ROTATE_DAYS=30',
+      'PASSWORD_MIN_LENGTH=8',
+      'DB_PASSWORD_FILE=/run/secrets/db',
+      'SECRET_MANAGER_REGION=eu-west-1',
+      'STRIPE_PUBLISHABLE_KEY=pk_test_123',
+      'FEATURE_SECRET_MENU=false',
+      'export LOG_LEVEL="debug" # louder in dev',
+      'CI_DEPLOY_TOKEN= # set in the CI variables',
+      `MAIL_SANDBOX_PASSWORD=${PASSWORD_VALUE} # naso-allow-secret`,
+    ];
+    await put(dir, '.env.development', `${lines.join('\r\n')}\r\n`);
+    await put(dir, 'config/.env.staging', 'API_URL=https://staging.example.invalid\n');
+    const res = await commit('.env.development', 'config/.env.staging');
+    assert.equal(res.code, 0, res.output);
+    assert.doesNotMatch(res.output, /ENV_FILE|ENV_SECRET_VALUE/, res.output);
+  });
+});
+
+test('a listed env file with a value under a secret name is refused, and the value is not printed', async () => {
+  await withGate(async ({ dir, commit }) => {
+    await listEnvFiles(dir, ['.env.development']);
+    const lines = [
+      'API_URL=https://dev.example.invalid',
+      `SMTP_PASSWORD=${PASSWORD_VALUE}`,
+      `export STRIPE_WEBHOOK_SECRET="${PASSWORD_VALUE}" # rotated monthly`,
+      `JWT_SIGNING_KEY: '${PASSWORD_VALUE}'`,
+      `MAIL_PASSWORD=${PASSWORD_VALUE}#hash`,
+    ];
+    await put(dir, '.env.development', `${lines.join('\r\n')}\r\n`);
+    const res = await commit('.env.development');
+    assert.notEqual(res.code, 0, res.output);
+    assert.ok(!res.output.includes(PASSWORD_VALUE), `the value was printed:\n${res.output}`);
+    for (const line of [2, 3, 4, 5]) {
+      assert.match(res.output, new RegExp(`\\.env\\.development:${line}\\s+ENV_SECRET_VALUE`), res.output);
+    }
+    assert.doesNotMatch(res.output, /\.env\.development:1\b/, res.output);
+    assert.doesNotMatch(res.output, /ENV_FILE/, res.output);
+  });
+});
+
+test('a placeholder or an empty-default reference under a secret name commits; a value that only contains the word does not', async () => {
+  await withGate(async ({ dir, commit }) => {
+    await listEnvFiles(dir, ['.env.development']);
+    const lines = [
+      'SMTP_PASSWORD=<set in the vault>',
+      'STRIPE_WEBHOOK_SECRET="<from the Stripe dashboard>"',
+      'SENTRY_AUTH_TOKEN=your-sentry-auth-token',
+      'MAPS_API_KEY=YOUR_MAPS_API_KEY',
+      'SESSION_SECRET=replace-me',
+      'ADMIN_PASSWORD=changeme',
+      'CI_TOKEN=xxxxxxxx',
+      'MAIL_PASSWORD=********',
+      'DB_PASSWORD=${DB_PASSWORD:-}',
+    ];
+    await put(dir, '.env.development', `${lines.join('\n')}\n`);
+    const clean = await commit('.env.development');
+    assert.equal(clean.code, 0, clean.output);
+    assert.doesNotMatch(clean.output, /ENV_SECRET_VALUE/, clean.output);
+
+    // The word inside a value, or brackets that do not wrap all of it, is a value.
+    // A placeholder's opening words followed by a real value are a real value too.
+    const real = [
+      `REDIS_PASSWORD=${PASSWORD_VALUE}-your`,
+      `QUEUE_TOKEN=<${PASSWORD_VALUE}`,
+      'ADMIN_SECRET=change-me-a8f3kq',
+      `SENTRY_AUTH_TOKEN=your-${PASSWORD_VALUE}`,
+      'SESSION_SECRET=replace_with_k9x2mq7',
+    ];
+    await put(dir, '.env.development', `${[...lines, ...real].join('\n')}\n`);
+    const refused = await commit('.env.development');
+    assert.notEqual(refused.code, 0, refused.output);
+    for (const line of [10, 11, 12, 13, 14]) {
+      assert.match(refused.output, new RegExp(`\\.env\\.development:${line}\\s+ENV_SECRET_VALUE`), refused.output);
+    }
+    assert.ok(!refused.output.includes(PASSWORD_VALUE), refused.output);
+  });
+});
+
+test('a known key shape in a listed env file is refused under a harmless name too', async () => {
+  await withGate(async ({ dir, commit }) => {
+    await listEnvFiles(dir, ['.env.staging']);
+    await put(dir, '.env.staging', `API_URL=https://x.invalid\nGH=${GITHUB_FIXTURE}\n`);
+    const res = await commit('.env.staging');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /\.env\.staging:2\s+GITHUB_TOKEN/, res.output);
+    assert.ok(!res.output.includes(GITHUB_FIXTURE), 'the key was printed');
+  });
+});
+
+test('a file renamed onto a listed path has every line read, not only the changed ones', async () => {
+  await withGate(async ({ dir, git, commit }) => {
+    // .env.example is committed by name; a value in it was never read line by line. Renamed
+    // to a listed name, the value arrives in that file without being an added line.
+    await put(dir, '.env.example', `API_URL=https://x.invalid\nSMTP_PASSWORD=${PASSWORD_VALUE}\n`);
+    await git('add', '.env.example');
+    await git('commit', '-qm', 'example', '--no-verify');
+    await listEnvFiles(dir, ['.env.development']);
+    await git('mv', '.env.example', '.env.development');
+    let res = await commit('.env.development', '.env.example');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /\.env\.development:2\s+ENV_SECRET_VALUE/, res.output);
+    await git('reset', '-q', '--hard');
+
+    // Both ends listed, the value committed before the list existed: a scan that also named
+    // the deleted source would let git pair the two as a rename with no added lines.
+    await put(dir, '.env.staging', `API_URL=https://x.invalid\nSMTP_PASSWORD=${PASSWORD_VALUE}\n`);
+    await git('add', '.env.staging');
+    await git('commit', '-qm', 'before the list', '--no-verify');
+    await listEnvFiles(dir, ['.env.development', '.env.staging']);
+    await git('mv', '.env.staging', '.env.development');
+    res = await commit('.env.development', '.env.staging');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /\.env\.development:2\s+ENV_SECRET_VALUE/, res.output);
+  });
+});
+
+test('an env file not on the list is still refused by name, and the refusal says how to list it', async () => {
+  await withGate(async ({ dir, commit }) => {
+    await listEnvFiles(dir, ['.env.development']);
+    await put(dir, '.env.local', 'API_URL=https://x.invalid\n');
+    const res = await commit('.env.local');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /\.env\.local\s+ENV_FILE/, res.output);
+    assert.match(res.output, /committedEnvFiles/, res.output);
+  });
+});
+
+test('a config that is not JSON, or puts secrets in the wrong place, is said so and lists nothing', async () => {
+  await withGate(async ({ dir, commit }) => {
+    await put(dir, '.env.development', 'API_URL=https://x.invalid\n');
+    await put(dir, '.naso/config.json', '{ "secrets": { "committedEnvFiles": [".env.development"] }, }\n');
+    let res = await commit('.env.development');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /\.env\.development\s+ENV_FILE/, res.output);
+    assert.match(res.output, /\.naso\/config\.json is not valid JSON/, res.output);
+
+    await put(dir, '.naso/config.json', JSON.stringify({ claude: { secrets: { committedEnvFiles: ['.env.development'] } } }));
+    res = await commit('.env.development');
+    assert.notEqual(res.code, 0, res.output);
+    assert.match(res.output, /"claude"\.secrets is not read/, res.output);
+  });
+});
+
+test('a linked worktree reads the main checkout\'s list when .naso/ is kept out of git', async () => {
+  await withRepo(async ({ dir, git }) => {
+    await seedProject(dir, git);
+    const setup = await naso([dir, '--yes'], dir);
+    assert.equal(setup.code, 0, setup.stdout + setup.stderr);
+    const config = JSON.parse(await read(dir, '.naso/config.json'));
+    await put(dir, '.naso/config.json', JSON.stringify({ ...config, secrets: { committedEnvFiles: ['.env.development'] } }, null, 2));
+    const wt = await mkdtemp(path.join(os.tmpdir(), 'naso-wt-'));
+    await rm(wt, { recursive: true, force: true });
+    try {
+      await git('worktree', 'add', '-q', wt, '-b', 'feat/env');
+      assert.equal(await exists(wt, '.naso/config.json'), false, 'the worktree must not have a config of its own');
+      await put(wt, '.env.development', 'API_URL=https://x.invalid\n');
+      await exec('git', ['add', '.env.development'], wt);
+      const res = await exec('git', ['commit', '-m', 'feat: env'], wt);
+      const output = res.stdout + res.stderr;
+      assert.equal(res.code, 0, output);
+      assert.match(output, /Secrets: PASS/, output);
+    } finally {
+      await rm(wt, { recursive: true, force: true });
+    }
+  });
+});
+
+test('running setup again keeps the committed env files the team listed', async () => {
+  await withRepo(async ({ dir, git }) => {
+    await seedProject(dir, git);
+    let setup = await naso([dir, '--yes'], dir);
+    assert.equal(setup.code, 0, setup.stdout + setup.stderr);
+    const config = JSON.parse(await read(dir, '.naso/config.json'));
+    await put(dir, '.naso/config.json', JSON.stringify({ ...config, secrets: { committedEnvFiles: ['.env.development'] } }, null, 2));
+    setup = await naso([dir, '--yes', '--force'], dir);
+    assert.equal(setup.code, 0, setup.stdout + setup.stderr);
+    const after = JSON.parse(await read(dir, '.naso/config.json'));
+    assert.deepEqual(after.secrets, { committedEnvFiles: ['.env.development'] });
+  });
+});
