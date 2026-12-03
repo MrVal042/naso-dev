@@ -803,3 +803,27 @@ test('naso-allow-secret skips an assignment in code, and a credential URL or key
     assert.ok(!res.output.includes('Wq8rZt2mXv') && !res.output.includes(googleKey), res.output);
   });
 });
+
+test('in test files a JWT or a URL password warns instead of refusing; a provider key is still refused there', async () => {
+  await withGate(async ({ dir, commit }) => {
+    const claims = Buffer.from(JSON.stringify({ sub: 'delegate', role: 'service' })).toString('base64url');
+    const token = ['eyJhbGciOiJFUzI1NiJ9', claims, 'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'].join('.');
+    const url = ['postgres://u:', 'Wq8rZt2mXv', '@10.0.0.5/app'].join('');
+    await put(dir, 'test/delegation/test-vectors.json', `{ "valid": "${token}" }\n`);
+    await put(dir, 'src/config/env.spec.ts', `const DATABASE_URL = "${url}";\n`);
+    const res = await commit('test/delegation/test-vectors.json', 'src/config/env.spec.ts');
+    assert.equal(res.code, 0, res.output);
+    assert.match(res.output, /test\/delegation\/test-vectors\.json:1\s+JWT/, res.output);
+    assert.match(res.output, /src\/config\/env\.spec\.ts:1\s+URL_PASSWORD/, res.output);
+    assert.doesNotMatch(res.output, /BLOCKING/, res.output);
+    assert.ok(!res.output.includes(token) && !res.output.includes('Wq8rZt2mXv'), res.output);
+
+    // Outside tests the same token blocks, and a provider key blocks inside them too.
+    await put(dir, 'src/auth.ts', `const delegation = "${token}";\n`);
+    await put(dir, 'test/stripe.test.ts', `const key = "${STRIPE_FIXTURE}";\n`);
+    const refused = await commit('src/auth.ts', 'test/stripe.test.ts');
+    assert.notEqual(refused.code, 0, refused.output);
+    assert.match(refused.output, /src\/auth\.ts:1\s+JWT/, refused.output);
+    assert.match(refused.output, /test\/stripe\.test\.ts:1\s+STRIPE_SECRET_KEY/, refused.output);
+  });
+});

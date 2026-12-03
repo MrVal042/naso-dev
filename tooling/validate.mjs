@@ -242,15 +242,32 @@ export function scanEnvValues(files) {
  * translations hold the word "Password", docs hold examples. Env files have their own
  * rules. The key formats still read all of these; only the name-and-value rule skips them.
  */
-const ASSIGNMENT_SKIP = [
-  /(^|\/)\.naso\//,
-  /\.(md|mdx|markdown|txt|rst|adoc|snap|map|svg|lock|min\.js|min\.css)$/i,
+const TEST_PATHS = [
   /(^|\/)(__tests__|__mocks__|__fixtures__|tests?|specs?|fixtures?|mocks?|e2e|cypress|stories|testdata|test-data)\//i,
   /\.(test|spec|stories|story|e2e|cy)\.[a-z0-9]+$/i,
   /(^|\/)test_[^/]*\.py$/i,
   /_test\.(go|py)$/i,
+];
+
+/** Tests, fixtures, mocks and stories: where made-up credentials are supposed to live. */
+export const isTestPath = (filePath) => TEST_PATHS.some((pattern) => pattern.test(filePath));
+
+const ASSIGNMENT_SKIP = [
+  /(^|\/)\.naso\//,
+  /\.(md|mdx|markdown|txt|rst|adoc|snap|map|svg|lock|min\.js|min\.css)$/i,
+  ...TEST_PATHS,
   /(^|\/)(locales?|i18n|l10n|translations?|lang)\//i,
 ];
+
+/**
+ * Rules that warn instead of refusing in a test file. A JWT signed with a test key and a
+ * database URL with a made-up password are what token and config tests are made of: a
+ * dry run on two production repositories found 32 such lines in tests and no real one.
+ * Test vectors are often JSON, where no allow marker can go. A provider's key
+ * (AWS, Stripe, Google, GitHub, …) has no test version that looks real, so those still
+ * refuse everywhere.
+ */
+const WARN_IN_TESTS = new Set(['JWT', 'URL_PASSWORD']);
 
 /**
  * A word in the path that says its accounts are made up: seed and bootstrap scripts, e2e
@@ -602,8 +619,9 @@ async function runStep(name, cmd, args, cwd) {
  */
 async function scanSecrets(cwd, paths, staged, committedEnvFiles = new Set()) {
   const blocks = [];
+  const testWarnings = [];
 
-  if (!staged) return { blocks, envFiles: [] };
+  if (!staged) return { blocks, envFiles: [], testWarnings };
 
   for (const p of paths) {
     for (const rule of classifySecretPath(p)) {
@@ -628,11 +646,16 @@ async function scanSecrets(cwd, paths, staged, committedEnvFiles = new Set()) {
     const key = `${hit.path}\0${hit.line}\0${hit.rule}`;
     if (seen.has(key)) continue;
     if (hit.rule === 'SECRET_ASSIGNMENT' && shaped.has(`${hit.path}\0${hit.line}`)) continue;
+    if (WARN_IN_TESTS.has(hit.rule) && isTestPath(hit.path)) {
+      seen.add(key);
+      testWarnings.push({ path: hit.path, rule: hit.rule, line: hit.line });
+      continue;
+    }
     seen.add(key);
     blocks.push({ path: hit.path, rule: hit.rule, line: hit.line });
   }
 
-  return { blocks, envFiles };
+  return { blocks, envFiles, testWarnings };
 }
 
 /** The warn-only path rules, grouped for display. */
@@ -992,7 +1015,7 @@ async function runSecrets(cwd, staged, prefixes, strictScope) {
     record('Secrets config', 'warn', problem);
   }
 
-  const { blocks, envFiles } = await scanSecrets(cwd, paths, staged, settings.committedEnvFiles);
+  const { blocks, envFiles, testWarnings } = await scanSecrets(cwd, paths, staged, settings.committedEnvFiles);
 
   if (blocks.length > 0) {
     console.log('## BLOCKING — high-confidence secret rule match\n');
@@ -1013,6 +1036,13 @@ async function runSecrets(cwd, staged, prefixes, strictScope) {
   } else {
     const read = envFiles.length > 0 ? `, ${plural(envFiles.length, 'committed env file')} read line by line` : '';
     record('Secrets', 'pass', `${plural(paths.length, 'path')} checked${read}`);
+  }
+
+  if (testWarnings.length > 0) {
+    console.log('\n## Token or URL password in a test file (warn only)');
+    for (const w of testWarnings) console.log(`- ${w.path}:${w.line}  ${w.rule}`);
+    console.log('Next: confirm it is signed with a test key or made up. A real one belongs in a secret store.\n');
+    record('Secrets in tests', 'warn', `${testWarnings.length} line(s)`);
   }
 
   for (const { guidance, files } of await secretWarnings(paths)) {

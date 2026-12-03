@@ -342,7 +342,7 @@ On every commit the hook reads two things in the staged files.
 | `GITHUB_TOKEN` | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_` tokens |
 | `GITLAB_TOKEN` | `glpat-…` |
 | `NPM_TOKEN` | `npm_…` |
-| `SLACK_TOKEN` | `xoxb-`, `xoxp-` and the other `xox…-` tokens |
+| `SLACK_TOKEN` | a Slack token: `xoxb-`, `xoxp-` and the other `xox…-` prefixes followed by its numeric ids. The prefix alone, as in docs, passes |
 | `GOOGLE_API_KEY` | `AIza…`, except in Firebase's own `google-services.json` and `GoogleService-Info.plist`, which carry the app's key by design and cannot hold a marker |
 | `JWT` | a signed JSON Web Token, except a Supabase anon key (`"role": "anon"`) or a local Supabase key (`"iss": "supabase-demo"`), which ship in client code; the payload is read for those two fields only |
 | `SENDGRID_API_KEY` | `SG.….…` |
@@ -352,6 +352,8 @@ On every commit the hook reads two things in the staged files.
 | `GCP_SERVICE_ACCOUNT` | a Google service-account key file: `"type": "service_account"` with a non-empty `"private_key"` |
 
 Lockfiles are skipped. Only added lines are read, so a commit is not blamed for what is already in history.
+
+In a test file (`test/`, `tests/`, `__tests__/`, `spec/`, `fixtures/`, `mocks/`, `e2e/`, `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.go`), a `JWT` or `URL_PASSWORD` finding is shown as a warning and does not block. Token tests are built from JWTs signed with test keys and config tests from made-up database URLs, often in JSON, where no marker can go. Every other key format blocks in test files too: a provider's key has no test version that looks real.
 
 **A value under a secret name, in code and config: `SECRET_ASSIGNMENT`.** A password has no format, so its name has to say what it is. The hook reads the same names as `ENV_SECRET_VALUE` (below): a name whose last word is `password`, `passwd`, `passphrase`, `secret`, `token` or `credential`, `pass` or `pwd` after another word, or `key` after `api`, `access`, `private`, `secret`, `signing`, `encryption`, `master`, `auth` or `client`. It refuses one of those given a string:
 

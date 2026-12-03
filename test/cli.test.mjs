@@ -452,3 +452,13 @@ test('a Google service-account file is refused by name of the rule, even before 
   const template = ['{', account, '  "private_key": ""', '}'];
   assert.deepEqual(scanAddedLines(new Map([['sa.example.json', template.map((text, i) => ({ text, line: i + 1 }))]])), []);
 });
+
+test('a Slack token is refused by its shape, and a line that only names the prefix is not', () => {
+  const token = ['xoxb', '2402151234567', '4815162342108', 'aB3dEf6hIj9kLm2nOp5qRs8t'].join('-');
+  const lines = [
+    { text: `SLACK_BOT=${token}`, line: 1 },
+    { text: '| `SLACK_TOKEN` | `xoxb-`, `xoxp-` and the other `xox…-` tokens |', line: 2 },
+    { text: 'Bot tokens start with xoxb- and user tokens with xoxp-.', line: 3 },
+  ];
+  assert.deepEqual(scanAddedLines(new Map([['notes.md', lines]])), [{ path: 'notes.md', line: 1, rule: 'SLACK_TOKEN' }]);
+});

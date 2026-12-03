@@ -10,6 +10,8 @@
 
 ### Changed
 
+- **A JWT or a URL password in a test file warns instead of refusing.** Token and config tests are made of them, often in JSON test vectors, where no allow marker can go: a dry run on two production repositories found 32 such lines, all in tests, none real. Every provider key format still refuses in test files.
+- **`SLACK_TOKEN` needs a token, not its prefix.** A line that only said `xoxb-`, such as a README explaining Slack tokens, was refused. A Slack token is now matched by its prefix followed by its numeric ids.
 - **One finding per line.** When a line matches a key format and a secret name, only the key format is shown.
 
 ## 2.1.0

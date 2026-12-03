@@ -877,7 +877,9 @@ export const CONTENT_RULES = [
   { name: 'GITHUB_TOKEN', pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b/ },
   { name: 'GITLAB_TOKEN', pattern: /\bglpat-[A-Za-z0-9_-]{20,}/ },
   { name: 'NPM_TOKEN', pattern: /\bnpm_[A-Za-z0-9]{36}\b/ },
-  { name: 'SLACK_TOKEN', pattern: /\bxox[baprs]-/ },
+  // The prefix alone used to match, so a README that said "bot tokens start with xoxb-" could
+  // not be committed. A token has numeric workspace and user ids after it.
+  { name: 'SLACK_TOKEN', pattern: /\bxox[baprs]-\d{6,}-[0-9A-Za-z-]{6,}/ },
   // Firebase's client config files carry the app's API key by design, are generated, and are
   // JSON or plist, where no allow marker can go. Every mobile app commits them.
   {
