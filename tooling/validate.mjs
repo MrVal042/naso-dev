@@ -228,11 +228,13 @@ function isHarmlessValue(value) {
   );
 }
 
+// Words only, to the end: `your-sentry-token` is a placeholder, `your-a8f3kq` is a token
+// someone typed after the placeholder's first word.
 function isPlaceholder(v) {
   return (
     /^<[^<>]*>$/.test(v) ||
-    /^your[-_ ]/i.test(v) ||
-    /^(replace|change)[-_ ]?(me|with|this)\b/i.test(v) ||
+    /^your([-_ ][a-z]+)+$/i.test(v) ||
+    /^(replace|change)[-_ ]?(me|with|this)([-_ ][a-z]+)*$/i.test(v) ||
     /^(x{3,}|\*{3,})$/i.test(v)
   );
 }

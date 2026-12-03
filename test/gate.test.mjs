@@ -575,12 +575,20 @@ test('a placeholder or an empty-default reference under a secret name commits; a
     assert.doesNotMatch(clean.output, /ENV_SECRET_VALUE/, clean.output);
 
     // The word inside a value, or brackets that do not wrap all of it, is a value.
-    const real = [`REDIS_PASSWORD=${PASSWORD_VALUE}-your`, `QUEUE_TOKEN=<${PASSWORD_VALUE}`];
+    // A placeholder's opening words followed by a real value are a real value too.
+    const real = [
+      `REDIS_PASSWORD=${PASSWORD_VALUE}-your`,
+      `QUEUE_TOKEN=<${PASSWORD_VALUE}`,
+      'ADMIN_SECRET=change-me-a8f3kq',
+      `SENTRY_AUTH_TOKEN=your-${PASSWORD_VALUE}`,
+      'SESSION_SECRET=replace_with_k9x2mq7',
+    ];
     await put(dir, '.env.development', `${[...lines, ...real].join('\n')}\n`);
     const refused = await commit('.env.development');
     assert.notEqual(refused.code, 0, refused.output);
-    assert.match(refused.output, /\.env\.development:10\s+ENV_SECRET_VALUE/, refused.output);
-    assert.match(refused.output, /\.env\.development:11\s+ENV_SECRET_VALUE/, refused.output);
+    for (const line of [10, 11, 12, 13, 14]) {
+      assert.match(refused.output, new RegExp(`\\.env\\.development:${line}\\s+ENV_SECRET_VALUE`), refused.output);
+    }
     assert.ok(!refused.output.includes(PASSWORD_VALUE), refused.output);
   });
 });
