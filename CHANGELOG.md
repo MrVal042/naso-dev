@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+### Added
+
+- **A credential in code or config is refused, not only one in an env file.** The new `SECRET_ASSIGNMENT` rule reads the added lines of every changed file for a string given to a name that says it holds a credential: `SMTP_PASSWORD = "…"` in TypeScript or Python, `"client_secret": "…"` in JSON, `password: …` in YAML, `spring.datasource.password=…` in properties files, `export TOKEN=…` in shell, `ENV TOKEN=…` in a Dockerfile. References (`process.env.X`, `${{ secrets.X }}`), short and placeholder values, labels and storage keys pass. Tests, fixtures, translations, docs, build output, seed and local scripts, and a person's `password` field in a form or user record are not read by this rule. Run over 37 repositories (10,353 files, 1.77 million lines), it found 6 lines, each a real token or password.
+- **Nine more key formats**, in every file: Google API keys, JWTs, a password in a URL, GitLab `glpat-` tokens, npm tokens, SendGrid, Twilio API keys, Resend keys and Google service-account key files. The existing rules now also cover GitHub's `gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_` tokens, AWS `ASIA…` keys and Stripe `rk_` keys. Firebase's `google-services.json` and `GoogleService-Info.plist`, Supabase anon keys, local and example-domain URLs, and `postgres:postgres@db`-style URLs pass, because every app that uses them commits them.
+- **`test/secrets-dry-run.mjs`** measures a rule change on real repositories, printing path, line and rule only.
+
+### Changed
+
+- **One finding per line.** When a line matches a key format and a secret name, only the key format is shown.
+
 ## 2.1.0
 
 ### Added
